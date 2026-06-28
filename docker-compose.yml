@@ -1,0 +1,92 @@
+version: "3.9"
+
+x-pg-env: &pg-env
+  POSTGRES_USER: devin
+  POSTGRES_PASSWORD: devin
+
+x-superset-env: &superset-env
+  SUPERSET_SECRET_KEY: "${SUPERSET_SECRET_KEY:-demo-secret-change-in-prod}"
+  SQLALCHEMY_DATABASE_URI: "postgresql+psycopg2://devin:devin@postgres:5432/superset"
+  PYTHONPATH: /app/pythonpath
+  ANALYTICS_DB_URI: "postgresql+psycopg2://devin:devin@postgres:5432/remediation"
+
+services:
+
+  # ── Postgres: single instance, two logical databases ──────────────────────
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      <<: *pg-env
+      POSTGRES_DB: remediation
+      POSTGRES_MULTIPLE_DATABASES: superset
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-multiple-dbs.sh:/docker-entrypoint-initdb.d/init-multiple-dbs.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U devin -d remediation"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  # ── Devin Remediation Controller ──────────────────────────────────────────
+  controller:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://devin:devin@postgres:5432/remediation
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Superset init (runs once; superset waits for it to succeed) ────────────
+  superset-init:
+    image: apache/superset:3.1.0
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *superset-env
+    volumes:
+      - superset_home:/app/superset_home
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./superset/setup_superset.py:/app/pythonpath/setup_superset.py:ro
+      - ./superset/bootstrap.sh:/app/bootstrap.sh:ro
+    command: ["/bin/bash", "/app/bootstrap.sh"]
+
+  # ── Apache Superset ────────────────────────────────────────────────────────
+  superset:
+    image: apache/superset:3.1.0
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      superset-init:
+        condition: service_completed_successfully
+    environment:
+      <<: *superset-env
+    volumes:
+      - superset_home:/app/superset_home
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+    ports:
+      - "8088:8088"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8088/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+volumes:
+  postgres_data:
+  superset_home:
